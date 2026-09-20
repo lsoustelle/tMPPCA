@@ -12,9 +12,8 @@ MP-PCA denoiser for MRI data compatible with the tensor method [2] — Python pa
 ## Installation
 
 ```bash
-git clone https://github.com/lsoustelle/tmppca.git
-cd tmppca
-conda create -n tmppca -c conda-forge python=3.11 numpy scipy nibabel pybind11 eigen cmake gxx_linux-64 openmp scikit-build-core ninja -y
+git clone https://github.com/lsoustelle/tmppca.git && cd tmppca
+conda env create -f environment.yml
 conda activate tmppca
 pip install .
 ```

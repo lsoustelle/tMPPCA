@@ -1,0 +1,15 @@
+name: tmppca
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy
+  - scipy
+  - nibabel
+  - pybind11
+  - eigen
+  - openmp
+  - scikit-build-core
+  - ninja
+  - gxx_linux-64
+  - cmake
