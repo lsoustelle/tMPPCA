@@ -3,6 +3,7 @@
 #include <Eigen/Dense>
 #include <vector>
 #include <numeric>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -17,10 +18,19 @@ struct NoiseEstimate { double sigma2; int P; };
 struct DiscardResult { Matrix U; Vector s; Matrix V; int P; };
 struct DenoiseResult { Matrix X; double sigma2; std::vector<int> P; };
 
+// Noise-estimation criterion
+//   Symmetric  : estimate_noise() below (default)
+//   UpperBound : estimate_noise_upper_bound(), MP upper-bound criterion of
+//                Olesen et al. 2022 (Magn Reson Med, doi:10.1002/mrm.29478)
+enum class NoiseEstimator : int { Symmetric = 0, UpperBound = 1 };
+
 // ============================================================
 //  estimate_noise
 //
-//  Symmetric MP-PCA noise estimator (Olesen et al. 2022).
+//  Symmetric MP-PCA noise estimator: width/mean crossing criterion of
+//  Veraart et al. 2016 (NeuroImage, Eqs. 10-11), with the p-reduced width
+//  following Cordero-Grande et al. 2019 (NeuroImage, Eq. 19) and the
+//  p-reduced mean of Olesen et al. 2022 (Eq. 4), i.e. symmetric in M and N.
 //
 //  Combines two independent sigma² estimates at each candidate rank p:
 //    sigmasq_1[p]: energy-based — tail variance / remaining degrees of freedom
@@ -58,10 +68,9 @@ inline NoiseEstimate estimate_noise(const Vector& s, int M, int N)
     }
 
     // ── Width estimator (sigmasq_2)
-    // sigmasq_2[p] = (s²[p] - s²[Mp-1]) / (4 * sqrt(Np * Mp))
-    // Theoretical MP bulk width = 4 * sigma² * sqrt(Np * Mp).
+    // sigmasq_2[p] = (s²[p] - s²[Mp-1]) / (4 * sqrt((Np-p) * (Mp-p)))
+    // Theoretical MP bulk width = 4 * sigma² * sqrt((Np-p) * (Mp-p)).
     // Defined for p in [0, Mp-2] only (need at least one bulk eigenvalue).
-    const double range_mp  = 4.0 * std::sqrt((double)Np * (double)Mp);
     const double last_val2 = s(Mp - 1) * s(Mp - 1);
 
     // ── Find crossover
@@ -69,6 +78,7 @@ inline NoiseEstimate estimate_noise(const Vector& s, int M, int N)
     int t = Mp - 2;  // fallback: use near-last component
     for (int p = 0; p < Mp - 1; ++p)
     {
+        const double range_mp    = 4.0 * std::sqrt((double)(Np - p) * (double)(Mp - p));
         const double sigmasq_2_p = (s(p) * s(p) - last_val2) / range_mp;
         if (sigmasq_2_p < sigmasq_1[p])
         {
@@ -79,11 +89,44 @@ inline NoiseEstimate estimate_noise(const Vector& s, int M, int N)
 
     double sigma2 = sigmasq_1[t];
 
-    // Guard: degenerate patch (pure noise or numerical zero)
+    // Guard: degenerate patch (e.g. rank-deficient / numerical zero).
+    // Treat as "everything is signal" (P = Mp, sigma2 = 0 -> patch untouched),
+    // as estimate_noise_upper_bound() does. Returning P = 0 here inflated the
+    // joint sigma2 estimate and zeroed whole patches (black patches).
     if (sigma2 <= 0.0 || !std::isfinite(sigma2))
-        return { std::numeric_limits<double>::epsilon(), 0 };
+        return { 0.0, Mp };
 
     return { sigma2, t };
+}
+
+// ============================================================
+//  estimate_noise_upper_bound  (optional)
+//
+//  MP upper-bound criterion of Olesen et al. 2022 (Sec. 2):
+//    sigma2[p] = sum(s²[p:]) / ((M-p) * (N-p))
+//    P = first p with s²[p] < sigma2[p] * (sqrt(M) + sqrt(N))²
+//  i.e. the upper bound lambda_+ of the unmodified MP distribution.
+//  No eigenvalue below the bound -> P = M, sigma2 = 0.
+//
+//  s : singular values (descending), length M = min(rows, cols)
+//  N : prod(dims of the input patch) / M, as in the authors' implementation
+// ============================================================
+inline NoiseEstimate estimate_noise_upper_bound(const Vector& s, double N)
+{
+    const int    M     = (int)s.size();
+    const double edge2 = (std::sqrt((double)M) + std::sqrt(N))
+                       * (std::sqrt((double)M) + std::sqrt(N));
+
+    std::vector<double> tail(M + 1, 0.0);
+    for (int k = M - 1; k >= 0; --k) tail[k] = tail[k + 1] + s(k) * s(k);
+
+    for (int p = 0; p < M; ++p)
+    {
+        const double sigma2_p = tail[p] / ((double)(M - p) * (N - (double)p));
+        if (s(p) * s(p) < sigma2_p * edge2)
+            return { sigma2_p, (p == 0 && std::min((double)M, N) == 1.0) ? 1 : p };
+    }
+    return { 0.0, M };
 }
 
 // ============================================================
@@ -132,16 +175,27 @@ inline Vector apply_optimal_shrinkage(const Vector& s, int M, int N, double sigm
 //  optim_shrinkage : apply Gavish-Donoho optimal singular-value shrinkage
 //  joint_noise_est : pool noise estimates from all modes (only meaningful
 //                    when dims.size() >= 3; ignored for 2-mode data)
+//  estimator       : noise-estimation criterion (default: Symmetric)
+//
+//  P has 1 entry for a matrix (nd == 2) and nd entries for a tensor
+//  (Olesen et al. 2022, Eqs. 6 and 8; used by the SNR-gain formula).
 // ============================================================
 inline DenoiseResult denoise_array_tmppca(
     const double*               ptr,
     const std::vector<ssize_t>& dims,
     bool                        optim_shrinkage,
-    bool                        joint_noise_est)
+    bool                        joint_noise_est,
+    NoiseEstimator              estimator = NoiseEstimator::Symmetric)
 {
     const int    nd          = (int)dims.size();
     const size_t total_elems = std::accumulate(
         dims.begin(), dims.end(), size_t(1), std::multiplies<size_t>());
+    const int    nP          = (nd <= 2) ? 1 : nd;
+
+    // Special case: matrix with a singleton dimension (nothing to denoise)
+    if (nd <= 2 && std::min(dims[0], (ssize_t)(total_elems / dims[0])) <= 1)
+        return { Eigen::Map<const Matrix>(ptr, dims[0], total_elems / dims[0]), 0.0,
+                 std::vector<int>(1, 1) };
 
     // --------------------------------------------------------
     // SIGMA ESTIMATION PASS
@@ -152,7 +206,17 @@ inline DenoiseResult denoise_array_tmppca(
 
     Matrix X_work = Eigen::Map<const Matrix>(ptr, dims[0], total_elems / dims[0]);
 
-    struct ModeInfo { Vector s; ssize_t rows, cols; int P; };
+    // N: max(rows, cols) for Symmetric; prod(dims) / M for UpperBound
+    struct ModeInfo { Vector s; ssize_t rows, cols; int P; double N; };
+    auto estimate = [&](const Vector& s, ssize_t rows, ssize_t cols) -> ModeInfo {
+        if (estimator == NoiseEstimator::UpperBound)
+        {
+            const double N = (double)total_elems / (double)s.size();
+            return { s, rows, cols, estimate_noise_upper_bound(s, N).P, N };
+        }
+        return { s, rows, cols, estimate_noise(s, (int)rows, (int)cols).P,
+                 (double)std::max(rows, cols) };
+    };
     std::vector<ModeInfo> modes;
     modes.reserve(nSVD);
 
@@ -172,8 +236,7 @@ inline DenoiseResult denoise_array_tmppca(
             n0_U = svd.matrixU().eval();
             n0_V = svd.matrixV().eval();
 
-            NoiseEstimate ne = estimate_noise(n0_s, (int)rows, (int)cols);
-            modes.push_back({ n0_s, rows, cols, ne.P });
+            modes.push_back(estimate(n0_s, rows, cols));
             X_work.noalias() = n0_V * n0_s.asDiagonal();
         }
         else
@@ -182,8 +245,7 @@ inline DenoiseResult denoise_array_tmppca(
             const Vector s = svd.singularValues().eval();
             const Matrix V = svd.matrixV().eval();
 
-            NoiseEstimate ne = estimate_noise(s, (int)rows, (int)cols);
-            modes.push_back({ s, rows, cols, ne.P });
+            modes.push_back(estimate(s, rows, cols));
             X_work.noalias() = V * s.asDiagonal();
         }
     }
@@ -193,7 +255,7 @@ inline DenoiseResult denoise_array_tmppca(
     for (const auto& m : modes)
     {
         for (int k = m.P; k < (int)m.s.size(); ++k) num += m.s(k) * m.s(k);
-        denom += (double)(m.rows - m.P) * (double)(m.cols - m.P);
+        denom += ((double)m.s.size() - m.P) * (m.N - m.P);   // = (rows-P)(cols-P) for Symmetric
     }
     double sigma2 = (denom > 0.0) ? num / denom : 0.0;
 
@@ -273,6 +335,6 @@ inline DenoiseResult denoise_array_tmppca(
         }
     }
 
-    P_list.resize(nd, 0);
+    P_list.resize(nP, 0);
     return { std::move(X_work), sigma2, std::move(P_list) };
 }

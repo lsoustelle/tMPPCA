@@ -7,6 +7,7 @@
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <algorithm>
 #include <limits>
 #include <atomic>
@@ -26,7 +27,7 @@ struct SlidingWindowResult
     std::vector<double> sigma2;     // per-voxel, length num_vox
     std::vector<double> P;          // per-voxel × n_modes, length num_vox * n_modes
     std::vector<double> snr_gain;   // per-voxel, length num_vox
-    int                 n_modes;
+    int                 n_modes;    // number of P columns: 1 for matrix patches, 1 per mode otherwise
 };
 
 // ============================================================
@@ -52,6 +53,7 @@ static inline void unravel_f(int idx, const std::vector<int>& dims, std::vector<
 //  center_only     : only accumulate centre voxel per patch
 //  optim_shrinkage : optimal singular-value shrinkage
 //  joint_noise_est : use all modes for noise estimation
+//  estimator       : noise-estimation criterion (see core_tmppca.hpp)
 //  num_threads     : OpenMP thread count (0 -> use OMP_NUM_THREADS / all cores)
 // ============================================================
 inline SlidingWindowResult denoise_tmppca(
@@ -65,7 +67,8 @@ inline SlidingWindowResult denoise_tmppca(
     bool                          center_only,
     bool                          optim_shrinkage,
     bool                          joint_noise_est,
-    int                           num_threads)
+    int                           num_threads,
+    NoiseEstimator                estimator = NoiseEstimator::Symmetric)
 {
     const int nw       = (int)dims_vox.size();
     const int nm       = (int)dims_meas.size();
@@ -74,7 +77,25 @@ inline SlidingWindowResult denoise_tmppca(
     const int num_meas = (int)std::accumulate(
         dims_meas.begin(), dims_meas.end(), 1, std::multiplies<int>());
 
+    // ── input validation (a window larger than the image would silently
+    //    skip every patch and return the raw data)
+    if ((int)window.size() != nw)
+        throw std::invalid_argument("window must have one value per spatial dimension");
     if (stride.empty()) stride.assign(nw, 1);
+    if ((int)stride.size() != nw)
+        throw std::invalid_argument("stride must have one value per spatial dimension");
+    for (int d = 0; d < nw; ++d)
+    {
+        if (window[d] < 1)
+            throw std::invalid_argument("window values must be >= 1");
+        if (window[d] > dims_vox[d])
+            throw std::invalid_argument(
+                "window[" + std::to_string(d) + "]=" + std::to_string(window[d]) +
+                " exceeds spatial dimension " + std::to_string(dims_vox[d]) +
+                " (use 1 for singleton dimensions, e.g. single-slice data)");
+        if (stride[d] < 1)
+            throw std::invalid_argument("stride values must be >= 1");
+    }
 
     // ── patch tensor structure 
     std::vector<int> array_size;
@@ -121,7 +142,13 @@ inline SlidingWindowResult denoise_tmppca(
     }
     std::vector<ssize_t> new_size;
     for (auto s : new_size_full) if (s > 1) new_size.push_back(s);
-    const int n_modes = (int)new_size.size();
+    if (new_size.size() < 2)
+        throw std::invalid_argument("patch must have at least 2 non-singleton modes "
+                                    "(window voxels x measurements)");
+    // Number of P columns returned by the patch denoiser:
+    // 1 for a matrix (2 modes), one per mode for a tensor (Olesen et al. 2022, Eqs. 6 and 8).
+    // This also drives the SNR-gain formula below.
+    const int n_modes = (new_size.size() == 2) ? 1 : (int)new_size.size();
 
     // new_size_snr = new_size + [1]
     std::vector<double> new_size_snr(new_size.begin(), new_size.end());
@@ -283,7 +310,7 @@ inline SlidingWindowResult denoise_tmppca(
 
         // Denoise
         DenoiseResult res = denoise_array_tmppca(
-            patch.data(), new_size, optim_shrinkage, joint_noise_est);
+            patch.data(), new_size, optim_shrinkage, joint_noise_est, estimator);
 
         // Progress: any thread increments; first to reach a new % prints it
         {

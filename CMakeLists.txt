@@ -30,9 +30,11 @@ target_link_libraries(tmppca_cpp PRIVATE Eigen3::Eigen)
 
 # Release-mode optimisations (scikit-build-core sets these automatically,
 # but keep them explicit so a plain cmake build also gets them).
+# NOTE: no -ffast-math / /fp:fast -- Eigen's BDCSVD loses accuracy under
+# unsafe math optimisations, and fast-math removes the NaN/Inf checks.
 target_compile_options(tmppca_cpp PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O3 -march=native -ffast-math>
-    $<$<CXX_COMPILER_ID:MSVC>:/O2 /fp:fast>
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O3 -march=native>
+    $<$<CXX_COMPILER_ID:MSVC>:/O2>
 )
 
 if(OpenMP_CXX_FOUND)

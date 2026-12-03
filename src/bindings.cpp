@@ -8,13 +8,22 @@
 
 namespace py = pybind11;
 
+static NoiseEstimator parse_estimator(const std::string& name)
+{
+    if (name == "symmetric")   return NoiseEstimator::Symmetric;
+    if (name == "upper_bound") return NoiseEstimator::UpperBound;
+    throw std::invalid_argument("noise_estimator must be 'symmetric' (default) or "
+                                "'upper_bound' (got '" + name + "')");
+}
+
 // ============================================================
 //  denoise_array_tmppca  (single-patch)
 // ============================================================
 static py::tuple py_denoise(
     py::array_t<double, py::array::f_style | py::array::forcecast> X_in,
     bool optim_shrinkage,
-    bool joint_noise_est)
+    bool joint_noise_est,
+    const std::string& noise_estimator)
 {
     auto buf = X_in.request();
     if (buf.ndim < 2)
@@ -25,7 +34,7 @@ static py::tuple py_denoise(
     const double* ptr = static_cast<const double*>(buf.ptr);
 
     DenoiseResult res = denoise_array_tmppca(
-        ptr, dims, optim_shrinkage, joint_noise_est);
+        ptr, dims, optim_shrinkage, joint_noise_est, parse_estimator(noise_estimator));
 
     // Build Fortran-order output array
     std::vector<ssize_t> strides(nd);
@@ -50,8 +59,10 @@ static py::tuple py_denoise_sliding(
     bool                           center_only,
     bool                           optim_shrinkage,
     bool                           joint_noise_est,
-    int                            num_threads)
+    int                            num_threads,
+    const std::string&             noise_estimator)
 {
+    const NoiseEstimator estimator = parse_estimator(noise_estimator);
     auto buf = data_in.request();
     const int nd = (int)buf.ndim;
     if (nd < 2) throw std::runtime_error("data must have at least 2 dimensions");
@@ -84,7 +95,7 @@ static py::tuple py_denoise_sliding(
     SlidingWindowResult res = denoise_tmppca(
         data_ptr, dims_vox, dims_meas, window,
         mode_grouping, mask_ptr, stride, center_only,
-        optim_shrinkage, joint_noise_est, num_threads);
+        optim_shrinkage, joint_noise_est, num_threads, estimator);
 
     // Build Fortran-order output arrays
     std::vector<ssize_t> data_shape(buf.shape.begin(), buf.shape.end());
@@ -129,6 +140,7 @@ PYBIND11_MODULE(tmppca_cpp, m)
           py::arg("X"),
           py::arg("optim_shrinkage")  = false,
           py::arg("joint_noise_est")  = true,
+          py::arg("noise_estimator")  = "symmetric",
           R"doc(
 Denoise a single patch (inner denoiser).
 
@@ -137,10 +149,11 @@ Parameters
 X               : ndarray, Fortran-order, shape (mode0, mode1, ...)
 optim_shrinkage : optimal singular-value shrinkage (default False)
 joint_noise_est : use all modes for noise estimation (default True)
+noise_estimator : 'symmetric' (default) or 'upper_bound' (MP upper bound, Olesen et al. 2022)
 
 Returns
 -------
-(denoised, sigma2, P)
+(denoised, sigma2, P) -- P has 1 entry for a matrix, one per mode for a tensor
           )doc");
 
     m.def("denoise_tmppca",
@@ -154,6 +167,7 @@ Returns
           py::arg("optim_shrinkage")   = true,
           py::arg("joint_noise_est")   = true,
           py::arg("num_threads")       = 0,
+          py::arg("noise_estimator")   = "symmetric",
           R"doc(
 Sliding-window recursive tensor MPPCA denoiser.
 
@@ -165,9 +179,12 @@ mode_grouping   : list of lists of int — tensor grouping (0-based). Default: g
 mask            : bool array, shape = spatial dims (optional)
 stride          : int array, step per spatial dim (default: all 1s)
 center_only     : only accumulate centre voxel per patch (default False)
-optim_shrinkage : optimal singular-value shrinkage (default False)
+optim_shrinkage : optimal singular-value shrinkage (default True)
 joint_noise_est : use all modes for noise estimation (default True)
 num_threads     : OpenMP thread count, 0 = use OMP_NUM_THREADS / all cores (default 0)
+noise_estimator : 'symmetric' (default) or 'upper_bound' (MP upper bound, Olesen et al. 2022)
+
+Single-slice data: pass shape (X, Y, 1, ...) with window [wx, wy, 1].
 
 Returns
 -------

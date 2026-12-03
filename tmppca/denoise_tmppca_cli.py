@@ -10,21 +10,25 @@ import nibabel
 
 try:
     from tmppca import tmppca_cpp
-except ImportError:
+except ImportError as e:
     raise ImportError(
         'Could not import tmppca_cpp extension. '
         'Please rebuild the package: pip install .'
-    )
+    ) from e
+from tmppca.nifti_io import load_nifti, save_nifti
 
 def main():
     ## parse arguments
     text_description = "Sliding-window (tensor) MP-PCA for multi-dimensional MRI data denoising.\n \
-        Implements the MP-PCA algorithm with symmetric noise estimator as in [2].\n \
+        Implements the MP-PCA algorithm with symmetric noise estimator [1, 2, 4].\n \
         The denoiser operates on 4D (X,Y,Z,N; regular MP-PCA) or 5D (X,Y,Z,echoes,contrasts; tensor MP-PCA) data.\n \
+        Single-slice (2D) acquisitions are supported with Z=1 (X,Y,1,N or X,Y,1,echoes,contrasts).\n \
+        The number of dimensions is read from the NIfTI dim array (dim[5]>1 -> 5D), even if dim[0] is stale.\n \
         \nReferences: \
             \n\t [1] Veraart J et al., Denoising of diffusion MRI using random matrix theory, NeuroImage 2016. \
             \n\t [2] Olesen JL et al., Tensor denoising of multidimensional MRI data, Magn Reson Med. 2022. \
             \n\t [3] Fernandes F et al., MP-PCA denoising of fMRI time-series data can lead to artificial activation “spreading”, NeuroImage 2023. \
+            \n\t [4] Cordero-Grande L et al., Complex diffusion-weighted image estimation via matrix recovery under general noise models, NeuroImage 2019. \
         \nPlease cite: Olesen JL et al., Magn Reson Med 2022. doi:10.1002/mrm.29478"
     
     parser = argparse.ArgumentParser(description=text_description, formatter_class=RawTextHelpFormatter)
@@ -32,11 +36,11 @@ def main():
     parser.add_argument('output',       help="Output denoised NIfTI path")
     parser.add_argument('--sigma2',     nargs="?", help="Output sigma² map NIfTI path (optional)")
     parser.add_argument('--snr_gain',   nargs="?", help="Output SNR gain map NIfTI path (optional)")
-    parser.add_argument('--window',     required=True, nargs="?", default="5,5,5",
+    parser.add_argument('--window',     required=True, nargs="?",
                                         help="Patch window size (comma-separated), must match spatial dims of input.\n"
-                                             "  - For 3D spatial data: 3 values (e.g. 5,5,5)\n"
-                                             "  - For 2D spatial data: 2 values (e.g. 5,5)\n"
-                                             "  (default: 5,5,5)")
+                                             "  - For 3D & 2D-multi-slice spatial data: 3 values (e.g. 5,5,5)\n"
+                                             "  - For single-slice data (Z=1): 2 values (e.g. 5,5) or 3 values\n"
+                                             "    (the Z value is then forced to 1)")
     parser.add_argument('--mask',       nargs="?", help="Input binary brain mask NIfTI path (advised)")
     parser.add_argument('--num_threads', nargs="?", type=int, default=0,
                                         help="Number of OpenMP threads (default: 0 = all cores).")
@@ -55,6 +59,10 @@ def main():
     parser.add_argument('--no_joint_noise', action='store_true',
                                         help="Disable joint noise estimation across tensor modes.\n"
                                              "Only meaningful for 5D data (nd >= 3); ignored otherwise.")
+    parser.add_argument('--noise_estimator', choices=['symmetric', 'upper_bound'], default='symmetric',
+                                        help="Noise-estimation criterion:\n"
+                                             "  symmetric   : width/energy sigma2 crossover criterion [1, 2, 4] (default)\n"
+                                             "  upper_bound : MP upper-bound criterion [2]")
     parser.add_argument('--mode_grouping', nargs="?", default=None,
                                         help="Tensor mode grouping for 5D data (semicolon-separated groups of\n"
                                              "comma-separated 0-based axis indices).\n"
@@ -76,6 +84,7 @@ def main():
     optim_shrinkage = not args.no_shrinkage
     joint_noise_est = not args.no_joint_noise
     center_only     = args.center_only
+    noise_estimator = args.noise_estimator
 
     #### parse window
     try:
@@ -107,62 +116,55 @@ def main():
     print('---- Checking entries for (t)MP-PCA denoising ----')
     print('--------------------------------------------------')
 
-    #### Load input
+    #### Load input (robust to stale dim[0]; Z kept even if Z == 1)
     if not os.path.isfile(input_niipath):
         parser.error('Input file not found: {}'.format(input_niipath))
     print('Input image: {}'.format(input_niipath))
-    input_NII   = nibabel.load(input_niipath)
-    input_data  = input_NII.get_fdata().astype(numpy.float64)
+    try:
+        input_data, input_NII = load_nifti(input_niipath)
+    except ValueError as e:
+        parser.error(str(e))
     input_shape = input_data.shape
     nd          = input_data.ndim
     print('  shape\t\t -> {}'.format(input_shape))
-    print('  ndim\t\t -> {}'.format(nd))
+    print('  ndim\t\t -> {}{}'.format(nd, ' (tensor MP-PCA)' if nd == 5 else ' (MP-PCA)'))
 
-    ## data must be at least 4D
-    if nd < 4:
-        parser.error('Input image must be at least 4D (found {}D). A 3D image has no measurement dimension to denoise.'.format(nd))
-    if nd > 5:
-        parser.error('Input image must be 4D or 5D (found {}D).'.format(nd))
+    ## spatial dims are always the first 3 axes (X, Y, Z); Z may be 1
+    spatial_shape = input_shape[:3]
+    single_slice  = (spatial_shape[2] == 1)
+    if single_slice:
+        print('  single-slice\t -> yes (Z=1): 2D patches')
 
     #### Check window vs spatial dims
     if nw not in (2, 3):
         parser.error('--window must have 2 or 3 values (found {}).'.format(nw))
-    if nw != nd - (nd - 3):   # nw must equal number of spatial dims (nd-1 for 4D, nd-2 for 5D)
-        # spatial dims = first (nd - n_meas_dims) dims
-        # for 4D: 3 spatial; for 5D: 3 spatial -> always expect nw=3 unless data is 2D+meas
-        pass # checked more carefully below
-
-    ## determine number of spatial dims from data ndim and window size
-    ## convention: window defines spatial dims, remaining are measurement dims
-    n_spatial = nw
-    if nd == 4 and nw == 2:
-        # 2D+1 spatial + 1 measurement: valid (e.g. slice-by-slice)
-        pass
-    elif nd == 4 and nw == 3:
-        # standard 3D+1 measurement
-        pass
-    elif nd == 5 and nw == 3:
-        # standard 3D + 2 measurement dims (echoes x contrasts)
-        pass
-    elif nd == 5 and nw == 2:
-        parser.error('For 5D data a 3-value window is required (--window x,y,z). Found 2-value window with 5D input.')
-    else:
-        parser.error('Unsupported combination: {}D data with {}-value window.'.format(nd, nw))
+    if nw == 2:
+        if not single_slice:
+            parser.error('A 2-value window is only valid for single-slice data (Z=1); '
+                         'input spatial shape is {}.'.format(spatial_shape))
+        window = window + [1]
+    elif single_slice and window[2] != 1:
+        print('  note\t\t -> window Z value {} set to 1 (single-slice data)'.format(window[2]))
+        window[2] = 1
 
     ## each window dimension must be odd and must not exceed image extent
     for i, w in enumerate(window):
-        if w % 2 == 0:
-            parser.error('--window values must be odd integers (found even value {} at position {}).'.format(w, i))
         if w < 1:
             parser.error('--window values must be >= 1 (found {} at position {}).'.format(w, i))
-        if w > input_shape[i]:
+        if w % 2 == 0:
+            parser.error('--window values must be odd integers (found even value {} at position {}).'.format(w, i))
+        if w > spatial_shape[i]:
             parser.error('--window value {} at position {} exceeds image dimension {} (image size: {}).'.format(w, i, i, input_shape[i]))
 
     #### Check stride vs window
     if stride is not None:
-        if len(stride) != nw:
+        if len(stride) == 2 and nw == 2:
+            stride = stride + [1]
+        if len(stride) != 3:
             parser.error('--stride must have the same number of values as --window '
                          '(expected {}, found {}).'.format(nw, len(stride)))
+        if single_slice:
+            stride[2] = 1
         for i, s in enumerate(stride):
             if s < 1:
                 parser.error('--stride values must be >= 1 (found {} at position {}).'.format(s, i))
@@ -171,35 +173,40 @@ def main():
                              'this would leave unvisited voxels.'.format(s, i, window[i]))
 
     #### Check mode_grouping vs data ndim
+    ## indices refer to the patch axes (X, Y, Z, M1[, M2]); with a 2-value window
+    ## they refer to (X, Y, M1[, M2]) and are remapped to include Z.
     if mode_grouping is not None:
-        array_ndim = nw + (nd - nw)  # = nd
+        if nw == 2:
+            mode_grouping = [[i if i < 2 else i + 1 for i in grp] for grp in mode_grouping]
+            for grp in mode_grouping:
+                if 0 in grp or 1 in grp:
+                    grp.append(2)
+                    break
         all_indices = [idx for grp in mode_grouping for idx in grp]
         ## all indices must be in [0, nd-1]
         for idx in all_indices:
-            if idx < 0 or idx >= array_ndim:
+            if idx < 0 or idx >= nd:
                 parser.error('--mode_grouping index {} out of range '
-                             '(valid range: 0 to {}).'.format(idx, array_ndim - 1))
+                             '(valid range: 0 to {}).'.format(idx, nd - 1))
         ## no duplicates
         if len(all_indices) != len(set(all_indices)):
             parser.error('--mode_grouping contains duplicate axis indices.')
-        ## spatial dims (0..nw-1) must all appear in exactly one group
-        spatial_covered = set(range(nw))
-        grouping_flat   = set(all_indices)
-        if not spatial_covered.issubset(grouping_flat):
-            missing = spatial_covered - grouping_flat
+        ## spatial dims (0..2) must all appear
+        missing = set(range(3)) - set(all_indices)
+        if missing:
             parser.error('--mode_grouping is missing spatial axis indices: {}'.format(sorted(missing)))
     else:
         if nd == 5:
             ## auto-derive and inform user
-            mode_grouping_info = [list(range(nw))] + [[nw + k] for k in range(nd - nw)]
+            mode_grouping_info = [[0, 1, 2]] + [[k] for k in range(3, nd)]
             print('mode_grouping auto-derived -> {} '
                   '(use --mode_grouping to override).'.format(mode_grouping_info))
             print('')
 
     ## MP-PCA well-posed if n_win<n_meas
     n_win   = int(numpy.prod(window))
-    n_meas  = int(numpy.prod(input_shape[nw:]))
-    print('  patch matrix\t -> ({} spatial voxels) x ({} measurements)'.format(n_win, n_meas)) 
+    print('  patch tensor\t -> {} spatial voxels x {} measurements'.format(
+        n_win, ' x '.join(str(d) for d in input_shape[3:])))
 
     #### Load mask
     mask_data = None
@@ -208,11 +215,13 @@ def main():
             parser.error('Mask file not found: {}'.format(mask_niipath))
         print('Mask image: {}'.format(mask_niipath))
         mask_NII  = nibabel.load(mask_niipath)
-        mask_data = mask_NII.get_fdata().astype(numpy.float64)
-        ## mask must match spatial dims of input
-        if mask_data.shape != input_shape[:nw]:
-            parser.error('Mask spatial shape {} does not match input spatial shape {} '
-                         '(first {} dims).'.format(mask_data.shape, input_shape[:nw], nw))
+        mask_data = mask_NII.get_fdata()
+        ## mask must match spatial dims of input (a 2D mask is accepted for single-slice data)
+        if mask_data.size != int(numpy.prod(spatial_shape)) or \
+           mask_data.shape[:2] != tuple(spatial_shape[:2]):
+            parser.error('Mask spatial shape {} does not match input spatial shape {}.'
+                         .format(mask_data.shape, spatial_shape))
+        mask_data = numpy.asfortranarray(mask_data.reshape(spatial_shape, order='F') > 0)
         print('  shape\t\t -> {}'.format(mask_data.shape))
         print('  nonzero voxels -> {}'.format(int(mask_data.sum())))
         print('')
@@ -227,10 +236,11 @@ def main():
     print('---- (t)MP-PCA denoising parameters --------------')
     print('--------------------------------------------------')
     print('  Window size\t\t: {}'.format(window))
-    print('  Stride size\t\t: {}'.format(stride if stride is not None else [1]*nw))
+    print('  Stride size\t\t: {}'.format(stride if stride is not None else [1]*3))
     print('  Center only\t\t: {}'.format(center_only))
     print('  Optimal shrinkage\t: {}'.format(optim_shrinkage))
     print('  Joint noise estim.\t: {}'.format(joint_noise_est))
+    print('  Noise estimator\t: {}'.format(noise_estimator))
     if mode_grouping is not None:
         print('  Mode grouping\t\t: {}'.format(mode_grouping))
     print('  Number of threads\t: {}'.format(num_threads if num_threads > 0 else "all cores"))
@@ -245,21 +255,17 @@ def main():
     mg   = mode_grouping if mode_grouping is not None else []
     st   = stride        if stride        is not None else []
     denoised, sigma2_map, _, snr_gain_map = tmppca_cpp.denoise_tmppca(
-        input_data, w, mg, mask_data, st,
-        center_only, optim_shrinkage, joint_noise_est, num_threads)
+        numpy.asfortranarray(input_data), w, mg, mask_data, st,
+        center_only, optim_shrinkage, joint_noise_est, num_threads, noise_estimator)
     print('---- Done in {:.3f} seconds ----'.format(time.time() - start_time))
     print('')
 
     ####
-    def _save_nii(data, path):
-        img = nibabel.Nifti1Image(data.astype(numpy.float32), input_NII.affine, input_NII.header)
-        nibabel.save(img, path)
-
-    _save_nii(denoised,     output_niipath)
+    save_nifti(denoised, input_NII, output_niipath)
     if sigma2_niipath  is not None:
-        _save_nii(sigma2_map,   sigma2_niipath)
+        save_nifti(sigma2_map,   input_NII, sigma2_niipath)
     if snrgain_niipath is not None:
-        _save_nii(snr_gain_map, snrgain_niipath)
+        save_nifti(snr_gain_map, input_NII, snrgain_niipath)
     print('')
 
 ###################################################################
