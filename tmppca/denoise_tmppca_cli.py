@@ -15,7 +15,7 @@ except ImportError as e:
         'Could not import tmppca_cpp extension. '
         'Please rebuild the package: pip install .'
     ) from e
-from tmppca.nifti_io import load_nifti, save_nifti
+from tmppca.nifti_io import load_nifti, save_nifti, load_nifti_list, split_and_save
 
 def main():
     ## parse arguments
@@ -23,7 +23,9 @@ def main():
         Implements the MP-PCA algorithm with symmetric noise estimator [1, 2, 4].\n \
         The denoiser operates on 4D (X,Y,Z,N; regular MP-PCA) or 5D (X,Y,Z,echoes,contrasts; tensor MP-PCA) data.\n \
         Single-slice (2D) acquisitions are supported with Z=1 (X,Y,1,N or X,Y,1,echoes,contrasts).\n \
-        The number of dimensions is read from the NIfTI dim array (dim[5]>1 -> 5D), even if dim[0] is stale.\n \
+        The number of dimensions is read from the NIfTI dim array (dim[5]>1 -> 5D).\n \
+        Several 4D inputs (comma-separated, same spatial grid) are concatenated along the 4th dimension,\n \
+        denoised together (regular MP-PCA), and split back into one output per input.\n \
         \nReferences: \
             \n\t [1] Veraart J et al., Denoising of diffusion MRI using random matrix theory, NeuroImage 2016. \
             \n\t [2] Olesen JL et al., Tensor denoising of multidimensional MRI data, Magn Reson Med. 2022. \
@@ -32,16 +34,16 @@ def main():
         \nPlease cite: Olesen JL et al., Magn Reson Med 2022. doi:10.1002/mrm.29478"
     
     parser = argparse.ArgumentParser(description=text_description, formatter_class=RawTextHelpFormatter)
-    parser.add_argument('input',        help="Input NIfTI path (4D or 5D image)")
-    parser.add_argument('output',       help="Output denoised NIfTI path")
-    parser.add_argument('--sigma2',     nargs="?", help="Output sigma² map NIfTI path (optional)")
-    parser.add_argument('--snr_gain',   nargs="?", help="Output SNR gain map NIfTI path (optional)")
+    parser.add_argument('input',        help="Input NIfTI path (4D or 5D image), or several comma-separated\n"
+                                             "4D image paths (e.g. a.nii,b.nii), concatenated along the 4th dimension")
+    parser.add_argument('output',       help="Output denoised NIfTI path, or one comma-separated path per input")
     parser.add_argument('--window',     required=True, nargs="?",
                                         help="Patch window size (comma-separated), must match spatial dims of input.\n"
                                              "  - For 3D & 2D-multi-slice spatial data: 3 values (e.g. 5,5,5)\n"
-                                             "  - For single-slice data (Z=1): 2 values (e.g. 5,5) or 3 values\n"
-                                             "    (the Z value is then forced to 1)")
-    parser.add_argument('--mask',       nargs="?", help="Input binary brain mask NIfTI path (advised)")
+                                             "  - For single-slice data (Z=1): 2 values (e.g. 5,5)")
+    parser.add_argument('--sigma2',     nargs="?", help="Output sigma² map NIfTI path (optional; a single map for all inputs)")
+    parser.add_argument('--snr_gain',   nargs="?", help="Output SNR gain map NIfTI path (optional; a single map for all inputs)")
+    parser.add_argument('--mask',       nargs="?", help="Input binary brain mask NIfTI path")
     parser.add_argument('--num_threads', nargs="?", type=int, default=0,
                                         help="Number of OpenMP threads (default: 0 = all cores).")
 
@@ -65,7 +67,7 @@ def main():
                                              "  upper_bound : MP upper-bound criterion [2]")
     parser.add_argument('--mode_grouping', nargs="?", default=None,
                                         help="Tensor mode grouping for 5D data (semicolon-separated groups of\n"
-                                             "comma-separated 0-based axis indices).\n"
+                                             "comma-separated 0-based axis indices); ignored with multiple inputs.\n"
                                              "Auto-derived from window and data ndim if not provided.\n"
                                              "  e.g. for 5D (X,Y,Z,echoes,contrasts) with window=[5,5,5]:\n"
                                              "  --mode_grouping '0,1,2;3;4' (do not omit the quotes!)\n"
@@ -74,8 +76,14 @@ def main():
     args = parser.parse_args()
 
     #### parse & cast arguments
-    input_niipath   = args.input
-    output_niipath  = args.output
+    input_niipaths  = [p.strip() for p in args.input.split(',')]
+    output_niipaths = [p.strip() for p in args.output.split(',')]
+    multi_input     = len(input_niipaths) > 1
+    if len(output_niipaths) != len(input_niipaths):
+        parser.error('Number of outputs ({}) does not match number of inputs ({}).'
+                     .format(len(output_niipaths), len(input_niipaths)))
+    if set(map(os.path.abspath, output_niipaths)) & set(map(os.path.abspath, input_niipaths)):
+        parser.error('An output path is identical to an input path.')
     sigma2_niipath  = args.sigma2
     snrgain_niipath = args.snr_gain
     mask_niipath    = args.mask
@@ -103,7 +111,9 @@ def main():
 
     #### parse mode_grouping
     mode_grouping = None
-    if args.mode_grouping is not None:
+    if args.mode_grouping is not None and multi_input:
+        print('--mode_grouping ignored with multiple inputs.')
+    elif args.mode_grouping is not None:
         try:
             mode_grouping = [[int(i) for i in grp.split(',')]
                              for grp in args.mode_grouping.split(';')]
@@ -116,14 +126,22 @@ def main():
     print('---- Checking entries for (t)MP-PCA denoising ----')
     print('--------------------------------------------------')
 
-    #### Load input (robust to stale dim[0]; Z kept even if Z == 1)
-    if not os.path.isfile(input_niipath):
-        parser.error('Input file not found: {}'.format(input_niipath))
-    print('Input image: {}'.format(input_niipath))
+    #### Load input(s) (robust to stale dim[0]; Z kept even if Z == 1)
+    for path in input_niipaths:
+        if not os.path.isfile(path):
+            parser.error('Input file not found: {}'.format(path))
     try:
-        input_data, input_NII = load_nifti(input_niipath)
+        if multi_input:
+            input_data, splits, input_NIIs = load_nifti_list(input_niipaths)
+            for path, n in zip(input_niipaths, splits):
+                print('Input image: {} ({} volumes)'.format(path, n))
+            print('  concatenated along the 4th dimension')
+        else:
+            print('Input image: {}'.format(input_niipaths[0]))
+            input_data, input_NII = load_nifti(input_niipaths[0])
+            input_NIIs = [input_NII]
     except ValueError as e:
-        parser.error(str(e))
+        parser.error(str(e) + (' Multiple inputs must be 4D images on the same grid.' if multi_input else ''))
     input_shape = input_data.shape
     nd          = input_data.ndim
     print('  shape\t\t -> {}'.format(input_shape))
@@ -226,10 +244,11 @@ def main():
         print('  nonzero voxels -> {}'.format(int(mask_data.sum())))
         print('')
 
-    #### Check output path is writable
-    out_dir = os.path.dirname(os.path.abspath(output_niipath))
-    if not os.path.isdir(out_dir):
-        parser.error('Output directory does not exist: {}'.format(out_dir))
+    #### Check output path(s) are writable
+    for path in output_niipaths:
+        out_dir = os.path.dirname(os.path.abspath(path))
+        if not os.path.isdir(out_dir):
+            parser.error('Output directory does not exist: {}'.format(out_dir))
 
     ####
     print('--------------------------------------------------')
@@ -261,11 +280,14 @@ def main():
     print('')
 
     ####
-    save_nifti(denoised, input_NII, output_niipath)
+    if multi_input:
+        split_and_save(denoised, splits, input_NIIs, output_niipaths)
+    else:
+        save_nifti(denoised, input_NIIs[0], output_niipaths[0])
     if sigma2_niipath  is not None:
-        save_nifti(sigma2_map,   input_NII, sigma2_niipath)
+        save_nifti(sigma2_map,   input_NIIs[0], sigma2_niipath)
     if snrgain_niipath is not None:
-        save_nifti(snr_gain_map, input_NII, snrgain_niipath)
+        save_nifti(snr_gain_map, input_NIIs[0], snrgain_niipath)
     print('')
 
 ###################################################################

@@ -23,11 +23,14 @@ pip install .
 
 ## Usage
 
-### Command line
+### Command line (bash)
 
 ```bash
 # 4D or 5D NIfTI, 5x5x5 window, brain mask, noise-variance map
 denoise-tmppca data.nii.gz data_denoised.nii.gz --window 5,5,5 --mask mask.nii.gz --sigma2 data_sigma2.nii.gz
+
+# several 4D NIfTIs (same spatial grid, possibly different numbers of volumes) -- runs regular MP-PCA
+denoise-tmppca echoes1.nii,echoes2.nii echoes1_den.nii,echoes2_den.nii --window 5,5,5 --mask mask.nii.gz --sigma2 sigma2.nii.gz
 
 # single-slice data (Z = 1), MP upper-bound noise criterion
 denoise-tmppca slice.nii.gz slice_denoised.nii.gz --window 5,5 --noise_estimator upper_bound
@@ -53,7 +56,7 @@ save_nifti(denoised, img, 'data_denoised.nii.gz')     # float32, header of the i
 save_nifti(sigma2,   img, 'data_sigma2.nii.gz')
 ```
 
-### Standard data (regular MP-PCA)
+### Standard 4D data (regular MP-PCA)
 
 Concatenate all contrasts along the last axis, then pass them together:
 
@@ -62,7 +65,7 @@ Concatenate all contrasts along the last axis, then pass them together:
 denoised, *_ = tmppca_cpp.denoise_tmppca(data, window=[5, 5, 5])
 ```
 
-### Multi-modal data (tensor MP-PCA)
+### Multi-modal 5D+ data (tensor MP-PCA)
 
 For genuinely multi-dimensional measurement structures (e.g., window-voxels × TE × contrast; a.k.a., 3 "modes"), reshape your data accordingly (array shapes 3D+Contrast-1+Constrast-2).
 Example:
