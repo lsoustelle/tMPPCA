@@ -82,8 +82,6 @@ def main():
     if len(output_niipaths) != len(input_niipaths):
         parser.error('Number of outputs ({}) does not match number of inputs ({}).'
                      .format(len(output_niipaths), len(input_niipaths)))
-    if set(map(os.path.abspath, output_niipaths)) & set(map(os.path.abspath, input_niipaths)):
-        parser.error('An output path is identical to an input path.')
     sigma2_niipath  = args.sigma2
     snrgain_niipath = args.snr_gain
     mask_niipath    = args.mask
