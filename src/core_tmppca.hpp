@@ -7,16 +7,18 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <complex>
 
-using Matrix = Eigen::MatrixXd;
-using Vector = Eigen::VectorXd;
+using Vector = Eigen::VectorXd; // singular values: always real
+template <typename T> using MatrixT = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>;
+using Matrix = MatrixT<double>;
 
 // ============================================================
 //  Internal types
 // ============================================================
 struct NoiseEstimate { double sigma2; int P; };
-struct DiscardResult { Matrix U; Vector s; Matrix V; int P; };
-struct DenoiseResult { Matrix X; double sigma2; std::vector<int> P; };
+template <typename T> struct DiscardResult { MatrixT<T> U; Vector s; MatrixT<T> V; int P; };
+template <typename T> struct DenoiseResult { MatrixT<T> X; double sigma2; std::vector<int> P; };
 
 // Noise-estimation criterion
 //   Symmetric  : estimate_noise() below (default)
@@ -53,7 +55,7 @@ inline NoiseEstimate estimate_noise(const Vector& s, int M, int N)
     const int Mp = r;
     const int Np = (M > N) ? M : N;    // max(M, N)
 
-    // ── Energy estimator (sigmasq_1)
+    // Energy estimator (sigmasq_1)
     // sigmasq_1[p] = sum(s²[p:]) / ((Mp-p) * (Np-p))
     // Iterate from the tail, accumulating the suffix sum.
     std::vector<double> sigmasq_1(Mp);
@@ -67,13 +69,13 @@ inline NoiseEstimate estimate_noise(const Vector& s, int M, int N)
         }
     }
 
-    // ── Width estimator (sigmasq_2)
+    // Width estimator (sigmasq_2)
     // sigmasq_2[p] = (s²[p] - s²[Mp-1]) / (4 * sqrt((Np-p) * (Mp-p)))
     // Theoretical MP bulk width = 4 * sigma² * sqrt((Np-p) * (Mp-p)).
     // Defined for p in [0, Mp-2] only (need at least one bulk eigenvalue).
     const double last_val2 = s(Mp - 1) * s(Mp - 1);
 
-    // ── Find crossover
+    // Find crossover
     // t = first p in [0, Mp-2] where sigmasq_2[p] < sigmasq_1[p].
     int t = Mp - 2;  // fallback: use near-last component
     for (int p = 0; p < Mp - 1; ++p)
@@ -132,8 +134,9 @@ inline NoiseEstimate estimate_noise_upper_bound(const Vector& s, double N)
 // ============================================================
 //  discard_noise
 // ============================================================
-inline DiscardResult discard_noise(
-    const Matrix& U, const Vector& s, const Matrix& V, double sigma2)
+template <typename T>
+inline DiscardResult<T> discard_noise(
+    const MatrixT<T>& U, const Vector& s, const MatrixT<T>& V, double sigma2)
 {
     const int    M      = (int)U.rows();
     const int    N      = (int)V.rows();
@@ -180,8 +183,13 @@ inline Vector apply_optimal_shrinkage(const Vector& s, int M, int N, double sigm
 //  P has 1 entry for a matrix (nd == 2) and nd entries for a tensor
 //  (Olesen et al. 2022, Eqs. 6 and 8; used by the SNR-gain formula).
 // ============================================================
-inline DenoiseResult denoise_array_tmppca(
-    const double*               ptr,
+//  T = double or std::complex<double>. For complex data sigma2 = E|n|^2 and the
+//  MP / Gavish-Donoho formulas are unchanged. The mode-n core passed to the
+//  next level is conj(V) * S (= (U^H X)^T), which reduces to V * S for real T.
+// ============================================================
+template <typename T>
+inline DenoiseResult<T> denoise_array_tmppca(
+    const T*                    ptr,
     const std::vector<ssize_t>& dims,
     bool                        optim_shrinkage,
     bool                        joint_noise_est,
@@ -194,7 +202,7 @@ inline DenoiseResult denoise_array_tmppca(
 
     // Special case: matrix with a singleton dimension (nothing to denoise)
     if (nd <= 2 && std::min(dims[0], (ssize_t)(total_elems / dims[0])) <= 1)
-        return { Eigen::Map<const Matrix>(ptr, dims[0], total_elems / dims[0]), 0.0,
+        return { Eigen::Map<const MatrixT<T>>(ptr, dims[0], total_elems / dims[0]), 0.0,
                  std::vector<int>(1, 1) };
 
     // --------------------------------------------------------
@@ -204,7 +212,7 @@ inline DenoiseResult denoise_array_tmppca(
     // For nd == 2 a single estimation SVD is both sufficient and correct.
     const int nSVD = (joint_noise_est && nd > 2) ? nd : 1;
 
-    Matrix X_work = Eigen::Map<const Matrix>(ptr, dims[0], total_elems / dims[0]);
+    MatrixT<T> X_work = Eigen::Map<const MatrixT<T>>(ptr, dims[0], total_elems / dims[0]);
 
     // N: max(rows, cols) for Symmetric; prod(dims) / M for UpperBound
     struct ModeInfo { Vector s; ssize_t rows, cols; int P; double N; };
@@ -220,33 +228,33 @@ inline DenoiseResult denoise_array_tmppca(
     std::vector<ModeInfo> modes;
     modes.reserve(nSVD);
 
-    Matrix n0_U, n0_V;
+    MatrixT<T> n0_U, n0_V;
     Vector n0_s;
 
     for (int n = 0; n < nSVD; ++n)
     {
         const ssize_t rows = dims[n];
         const ssize_t cols = (ssize_t)X_work.size() / rows;
-        Matrix Xc = Eigen::Map<const Matrix>(X_work.data(), rows, cols);
+        MatrixT<T> Xc = Eigen::Map<const MatrixT<T>>(X_work.data(), rows, cols);
 
         if (n == 0)
         {
-            Eigen::BDCSVD<Matrix> svd(Xc, Eigen::ComputeThinU | Eigen::ComputeThinV);
+            Eigen::BDCSVD<MatrixT<T>> svd(Xc, Eigen::ComputeThinU | Eigen::ComputeThinV);
             n0_s = svd.singularValues().eval();
             n0_U = svd.matrixU().eval();
             n0_V = svd.matrixV().eval();
 
             modes.push_back(estimate(n0_s, rows, cols));
-            X_work.noalias() = n0_V * n0_s.asDiagonal();
+            X_work.noalias() = n0_V.conjugate() * n0_s.template cast<T>().asDiagonal();
         }
         else
         {
-            Eigen::BDCSVD<Matrix> svd(Xc, Eigen::ComputeThinV);
+            Eigen::BDCSVD<MatrixT<T>> svd(Xc, Eigen::ComputeThinV);
             const Vector s = svd.singularValues().eval();
-            const Matrix V = svd.matrixV().eval();
+            const MatrixT<T> V = svd.matrixV().eval();
 
             modes.push_back(estimate(s, rows, cols));
-            X_work.noalias() = V * s.asDiagonal();
+            X_work.noalias() = V.conjugate() * s.template cast<T>().asDiagonal();
         }
     }
 
@@ -273,14 +281,14 @@ inline DenoiseResult denoise_array_tmppca(
     // --------------------------------------------------------
     const int nd_rec = (nd <= 2) ? 1 : nd;
 
-    std::vector<Matrix>  U_list;
+    std::vector<MatrixT<T>> U_list;
     std::vector<int>     P_list;
     std::vector<ssize_t> cols_list;
     U_list.reserve(nd_rec);
     P_list.reserve(nd_rec);
     cols_list.reserve(nd_rec);
 
-    X_work = Eigen::Map<const Matrix>(ptr, dims[0], total_elems / dims[0]);
+    X_work = Eigen::Map<const MatrixT<T>>(ptr, dims[0], total_elems / dims[0]);
 
     for (int n = 0; n < nd_rec; ++n)
     {
@@ -288,13 +296,13 @@ inline DenoiseResult denoise_array_tmppca(
         const ssize_t cols = (ssize_t)X_work.size() / rows;
         cols_list.push_back(cols);
 
-        DiscardResult dr;
+        DiscardResult<T> dr;
         if (n == 0)
             dr = discard_noise(n0_U, n0_s, n0_V, sigma2);
         else
         {
-            Matrix Xc = Eigen::Map<const Matrix>(X_work.data(), rows, cols);
-            Eigen::BDCSVD<Matrix> svd(Xc, Eigen::ComputeThinU | Eigen::ComputeThinV);
+            MatrixT<T> Xc = Eigen::Map<const MatrixT<T>>(X_work.data(), rows, cols);
+            Eigen::BDCSVD<MatrixT<T>> svd(Xc, Eigen::ComputeThinU | Eigen::ComputeThinV);
             dr = discard_noise(svd.matrixU(), svd.singularValues(),
                                svd.matrixV(), sigma2);
         }
@@ -307,7 +315,7 @@ inline DenoiseResult denoise_array_tmppca(
             dr.s = apply_optimal_shrinkage(dr.s, Mr, Nr, sigma2);
         }
 
-        Matrix V_keep = dr.V;
+        MatrixT<T> V_keep = dr.V;
         Vector s_keep = dr.s;
 
         U_list.push_back(std::move(dr.U));
@@ -315,7 +323,7 @@ inline DenoiseResult denoise_array_tmppca(
 
         if (dr.P == 0) break;
 
-        X_work.noalias() = V_keep * s_keep.asDiagonal();
+        X_work.noalias() = V_keep.conjugate() * s_keep.template cast<T>().asDiagonal();
     }
 
     // --------------------------------------------------------
@@ -326,11 +334,11 @@ inline DenoiseResult denoise_array_tmppca(
     for (int n = num_levels - 1; n >= 0; --n)
     {
         if (P_list[n] == 0)
-            X_work = Matrix::Zero(dims[n], cols_list[n]);
+            X_work = MatrixT<T>::Zero(dims[n], cols_list[n]);
         else
         {
             const int P = P_list[n];
-            Matrix tmp = Eigen::Map<const Matrix>(X_work.data(), X_work.size() / P, P);
+            MatrixT<T> tmp = Eigen::Map<const MatrixT<T>>(X_work.data(), X_work.size() / P, P);
             X_work.noalias() = U_list[n] * tmp.transpose();
         }
     }

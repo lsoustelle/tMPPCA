@@ -2,6 +2,8 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <pybind11/eigen.h>
+#include <pybind11/complex.h>
+#include <complex>
 
 #include "core_tmppca.hpp"
 #include "denoise_tmppca.hpp"
@@ -19,8 +21,9 @@ static NoiseEstimator parse_estimator(const std::string& name)
 // ============================================================
 //  denoise_array_tmppca  (single-patch)
 // ============================================================
+template <typename T>
 static py::tuple py_denoise(
-    py::array_t<double, py::array::f_style | py::array::forcecast> X_in,
+    py::array_t<T, py::array::f_style | py::array::forcecast> X_in,
     bool optim_shrinkage,
     bool joint_noise_est,
     const std::string& noise_estimator)
@@ -31,18 +34,18 @@ static py::tuple py_denoise(
 
     const std::vector<ssize_t> dims(buf.shape.begin(), buf.shape.end());
     const int nd = (int)buf.ndim;
-    const double* ptr = static_cast<const double*>(buf.ptr);
+    const T* ptr = static_cast<const T*>(buf.ptr);
 
-    DenoiseResult res = denoise_array_tmppca(
+    DenoiseResult<T> res = denoise_array_tmppca<T>(
         ptr, dims, optim_shrinkage, joint_noise_est, parse_estimator(noise_estimator));
 
     // Build Fortran-order output array
     std::vector<ssize_t> strides(nd);
-    ssize_t s = sizeof(double);
+    ssize_t s = sizeof(T);
     for (int i = 0; i < nd; ++i) { strides[i] = s; s *= dims[i]; }
 
-    py::array_t<double> out(dims, strides);
-    std::memcpy(out.mutable_data(), res.X.data(), sizeof(double) * res.X.size());
+    py::array_t<T> out(dims, strides);
+    std::memcpy(out.mutable_data(), res.X.data(), sizeof(T) * res.X.size());
 
     return py::make_tuple(out, res.sigma2, res.P);
 }
@@ -50,8 +53,9 @@ static py::tuple py_denoise(
 // ============================================================
 //  denoise_tmppca  (sliding-window)
 // ============================================================
+template <typename T>
 static py::tuple py_denoise_sliding(
-    py::array_t<double, py::array::f_style | py::array::forcecast> data_in,
+    py::array_t<T, py::array::f_style | py::array::forcecast> data_in,
     py::array_t<int>               window_in,
     std::vector<std::vector<int>>  mode_grouping,
     py::object                     mask_obj,
@@ -78,7 +82,7 @@ static py::tuple py_denoise_sliding(
 
     const int num_vox = (int)std::accumulate(
         dims_vox.begin(), dims_vox.end(), 1, std::multiplies<int>());
-    const double* data_ptr = static_cast<const double*>(buf.ptr);
+    const T* data_ptr = static_cast<const T*>(buf.ptr);
 
     // mask
     const bool* mask_ptr = nullptr;
@@ -92,7 +96,7 @@ static py::tuple py_denoise_sliding(
         mask_ptr = static_cast<const bool*>(mb.ptr);
     }
 
-    SlidingWindowResult res = denoise_tmppca(
+    SlidingWindowResult<T> res = denoise_tmppca<T>(
         data_ptr, dims_vox, dims_meas, window,
         mode_grouping, mask_ptr, stride, center_only,
         optim_shrinkage, joint_noise_est, num_threads, estimator);
@@ -101,16 +105,16 @@ static py::tuple py_denoise_sliding(
     std::vector<ssize_t> data_shape(buf.shape.begin(), buf.shape.end());
     std::vector<ssize_t> vox_shape(buf.shape.begin(), buf.shape.begin() + nw);
 
-    auto f_strides = [](const std::vector<ssize_t>& shape) {
+    auto f_strides = [](const std::vector<ssize_t>& shape, size_t item = sizeof(double)) {
         std::vector<ssize_t> st(shape.size());
-        ssize_t s = sizeof(double);
+        ssize_t s = (ssize_t)item;
         for (int i = 0; i < (int)shape.size(); ++i) { st[i] = s; s *= shape[i]; }
         return st;
     };
 
-    py::array_t<double> denoised_out(data_shape, f_strides(data_shape));
+    py::array_t<T> denoised_out(data_shape, f_strides(data_shape, sizeof(T)));
     std::memcpy(denoised_out.mutable_data(), res.denoised.data(),
-                sizeof(double) * res.denoised.size());
+                sizeof(T) * res.denoised.size());
 
     py::array_t<double> sigma2_out(vox_shape, f_strides(vox_shape));
     std::memcpy(sigma2_out.mutable_data(), res.sigma2.data(),
@@ -135,8 +139,19 @@ PYBIND11_MODULE(tmppca_cpp, m)
 {
     m.doc() = "Recursive tensor MPPCA denoiser (C++ / Eigen backend)";
 
+    using cplx = std::complex<double>;
+    m.def("denoise_array_tmppca", &py_denoise<cplx>,
+          py::arg("X").noconvert(), py::arg("optim_shrinkage") = false,
+          py::arg("joint_noise_est") = true, py::arg("noise_estimator") = "symmetric");
+    m.def("denoise_tmppca", &py_denoise_sliding<cplx>,
+          py::arg("data").noconvert(), py::arg("window"),
+          py::arg("mode_grouping") = std::vector<std::vector<int>>{}, py::arg("mask") = py::none(),
+          py::arg("stride") = std::vector<int>{}, py::arg("center_only") = false,
+          py::arg("optim_shrinkage") = true, py::arg("joint_noise_est") = true,
+          py::arg("num_threads") = 0, py::arg("noise_estimator") = "symmetric");
+
     m.def("denoise_array_tmppca",
-          &py_denoise,
+          &py_denoise<double>,
           py::arg("X"),
           py::arg("optim_shrinkage")  = false,
           py::arg("joint_noise_est")  = true,
@@ -157,7 +172,7 @@ Returns
           )doc");
 
     m.def("denoise_tmppca",
-          &py_denoise_sliding,
+          &py_denoise_sliding<double>,
           py::arg("data"),
           py::arg("window"),
           py::arg("mode_grouping")     = std::vector<std::vector<int>>{},

@@ -21,14 +21,32 @@
 // ============================================================
 //  SlidingWindowResult
 // ============================================================
+template <typename T>
 struct SlidingWindowResult
 {
-    std::vector<double> denoised;   // Fortran-order, same shape as input
+    std::vector<T>      denoised;   // Fortran-order, same shape as input
     std::vector<double> sigma2;     // per-voxel, length num_vox
-    std::vector<double> P;          // per-voxel × n_modes, length num_vox * n_modes
+    std::vector<double> P;          // per-voxel x n_modes, length num_vox * n_modes
     std::vector<double> snr_gain;   // per-voxel, length num_vox
     int                 n_modes;    // number of P columns: 1 for matrix patches, 1 per mode otherwise
 };
+
+// ============================================================
+//  Helper: atomic accumulation (omp atomic does not accept std::complex)
+// ============================================================
+static inline void atomic_add(double& dst, double v)
+{
+#ifdef _OPENMP
+    #pragma omp atomic
+#endif
+    dst += v;
+}
+static inline void atomic_add(std::complex<double>& dst, const std::complex<double>& v)
+{
+    double* d = reinterpret_cast<double*>(&dst);
+    atomic_add(d[0], v.real());
+    atomic_add(d[1], v.imag());
+}
 
 // ============================================================
 //  Helper: flat Fortran-order index -> multi-index
@@ -56,8 +74,9 @@ static inline void unravel_f(int idx, const std::vector<int>& dims, std::vector<
 //  estimator       : noise-estimation criterion (see core_tmppca.hpp)
 //  num_threads     : OpenMP thread count (0 -> use OMP_NUM_THREADS / all cores)
 // ============================================================
-inline SlidingWindowResult denoise_tmppca(
-    const double*                 data_ptr,
+template <typename T>
+inline SlidingWindowResult<T> denoise_tmppca(
+    const T*                      data_ptr,
     const std::vector<int>&       dims_vox,
     const std::vector<int>&       dims_meas,
     const std::vector<int>&       window,
@@ -77,8 +96,8 @@ inline SlidingWindowResult denoise_tmppca(
     const int num_meas = (int)std::accumulate(
         dims_meas.begin(), dims_meas.end(), 1, std::multiplies<int>());
 
-    // ── input validation (a window larger than the image would silently
-    //    skip every patch and return the raw data)
+    // input validation (a window larger than the image would silently
+    // skip every patch and return the raw data)
     if ((int)window.size() != nw)
         throw std::invalid_argument("window must have one value per spatial dimension");
     if (stride.empty()) stride.assign(nw, 1);
@@ -97,7 +116,7 @@ inline SlidingWindowResult denoise_tmppca(
             throw std::invalid_argument("stride values must be >= 1");
     }
 
-    // ── patch tensor structure 
+    // patch tensor structure 
     std::vector<int> array_size;
     array_size.insert(array_size.end(), window.begin(), window.end());
     array_size.insert(array_size.end(), dims_meas.begin(), dims_meas.end());
@@ -106,7 +125,7 @@ inline SlidingWindowResult denoise_tmppca(
     if (mode_grouping.empty())
     {
         // Auto-derive: all spatial dims grouped, each measurement dim separate.
-        // E.g. nw=3, nm=2 -> [[0,1,2],[3],[4]]
+        // e.g. nw=3, nm=2 -> [[0,1,2],[3],[4]]
         std::vector<int> grp0;
         for (int k = 0; k < nw; ++k) grp0.push_back(k);
         mode_grouping.push_back(grp0);
@@ -156,7 +175,7 @@ inline SlidingWindowResult denoise_tmppca(
     const double prod_ns = std::accumulate(
         new_size_snr.begin(), new_size_snr.end(), 1.0, std::multiplies<double>());
 
-    // ── window index offsets 
+    // window index offsets 
     const int n_win = (int)std::accumulate(
         window.begin(), window.end(), 1, std::multiplies<int>());
     std::vector<int> increments(n_win);
@@ -186,7 +205,7 @@ inline SlidingWindowResult denoise_tmppca(
     const int n_total = (int)std::accumulate(
         new_size.begin(), new_size.end(), 1, std::multiplies<ssize_t>());
 
-    // ── identity-permute fast path 
+    // identity-permute fast path 
     // For the common case (default mode_grouping, 1 measurement dim), permute_order
     // is [0,1,2,...] — the permute/inverse-permute loops are pure overhead.
     // Detect this once and skip those loops entirely inside the hot loop.
@@ -194,18 +213,18 @@ inline SlidingWindowResult denoise_tmppca(
     for (int i = 0; i < array_ndim; ++i)
         if (permute_order[i] != i) { is_identity_permute = false; break; }
 
-    // ── pre-allocate outputs 
-    std::vector<double> denoised_flat(num_vox * (size_t)num_meas, 0.0);
+    // pre-allocate outputs 
+    std::vector<T>      denoised_flat(num_vox * (size_t)num_meas, T(0));
     std::vector<double> count_v(num_vox, 0.0);
     std::vector<double> sigma2_flat(num_vox, 0.0);
     std::vector<double> P_flat(num_vox * (size_t)n_modes, 0.0);
 
-    // ── OpenMP thread count 
+    // OpenMP thread count 
 #ifdef _OPENMP
     if (num_threads > 0) omp_set_num_threads(num_threads);
 #endif
 
-    // ── progress counter 
+    // progress counter 
     // Pre-count eligible patches so the percentage is accurate.
     int num_patches = 0;
     {
@@ -233,16 +252,16 @@ inline SlidingWindowResult denoise_tmppca(
     std::atomic<int> patches_done{0};
     std::atomic<int> last_pct_printed{-1};
 
-    // ── SIGINT handling 
+    // SIGINT handling 
     // CTRL+C sets this flag; the loop checks it and stops early.
     static std::atomic<int> sigint_caught{0};
     sigint_caught.store(0, std::memory_order_relaxed);
     auto prev_handler = std::signal(SIGINT, [](int){ sigint_caught.store(1, std::memory_order_relaxed); });
 
-    // ── main loop 
+    // main loop 
     // raw_patch and idx_vec are declared firstprivate / thread-local so each
     // thread has its own pre-allocated buffer — no per-iteration heap allocs.
-    std::vector<double> raw_patch_proto(n_total);   // template for firstprivate
+    std::vector<T>      raw_patch_proto(n_total);   // template for firstprivate
     std::vector<int>    idx_vec(nw);
 
 #ifdef _OPENMP
@@ -273,7 +292,7 @@ inline SlidingWindowResult denoise_tmppca(
         if (center_only && mask_ptr && !mask_ptr[i + increments[centre_idx]]) continue;
 
         // Reuse thread-private buffer (no heap alloc per patch)
-        std::vector<double>& raw_patch = raw_patch_proto;
+        std::vector<T>& raw_patch = raw_patch_proto;
 
         // Step 1: gather — col-major (vox-major) layout
         for (int k = 0; k < n_win; ++k)
@@ -285,14 +304,14 @@ inline SlidingWindowResult denoise_tmppca(
 
         // Step 2: permute raw_patch -> patch matrix
         // Fast path: identity permute -> direct map (zero-copy)
-        Matrix patch(new_size[0], n_total / (int)new_size[0]);
+        MatrixT<T> patch(new_size[0], n_total / (int)new_size[0]);
         if (is_identity_permute)
         {
-            std::memcpy(patch.data(), raw_patch.data(), sizeof(double) * n_total);
+            std::memcpy(patch.data(), raw_patch.data(), sizeof(T) * n_total);
         }
         else
         {
-            double* pp = patch.data();
+            T* pp = patch.data();
             std::vector<int> orig_idx(array_ndim, 0);
             for (int orig_flat = 0; orig_flat < n_total; ++orig_flat)
             {
@@ -309,7 +328,7 @@ inline SlidingWindowResult denoise_tmppca(
         }
 
         // Denoise
-        DenoiseResult res = denoise_array_tmppca(
+        DenoiseResult<T> res = denoise_array_tmppca<T>(
             patch.data(), new_size, optim_shrinkage, joint_noise_est, estimator);
 
         // Progress: any thread increments; first to reach a new % prints it
@@ -331,11 +350,11 @@ inline SlidingWindowResult denoise_tmppca(
         // Step 4: inverse permute result -> raw_patch
         if (is_identity_permute)
         {
-            std::memcpy(raw_patch.data(), res.X.data(), sizeof(double) * n_total);
+            std::memcpy(raw_patch.data(), res.X.data(), sizeof(T) * n_total);
         }
         else
         {
-            const double* rp = res.X.data();
+            const T* rp = res.X.data();
             std::vector<int> orig_idx(array_ndim, 0);
             for (int orig_flat = 0; orig_flat < n_total; ++orig_flat)
             {
@@ -357,12 +376,7 @@ inline SlidingWindowResult denoise_tmppca(
             if (center_only && k != centre_idx) continue;
             const int vox = i + increments[k];
             for (int m = 0; m < num_meas; ++m)
-            {
-#ifdef _OPENMP
-                #pragma omp atomic
-#endif
-                denoised_flat[vox + (size_t)num_vox * m] += raw_patch[k + (size_t)n_win * m];
-            }
+                atomic_add(denoised_flat[vox + (size_t)num_vox * m], raw_patch[k + (size_t)n_win * m]);
         }
 
         const auto& p = res.P;
@@ -408,7 +422,7 @@ inline SlidingWindowResult denoise_tmppca(
             }
         }
     }
-    // ── restore previous SIGINT handler
+    // restore previous SIGINT handler
     std::signal(SIGINT, prev_handler);
     if (sigint_caught.load(std::memory_order_relaxed))
     {
@@ -418,7 +432,7 @@ inline SlidingWindowResult denoise_tmppca(
     }
     std::fprintf(stderr, "\r  -------- tMPPCA denoising: 100%% --------\n");
 
-    // ── handle unvisited voxels
+    // handle unvisited voxels
     for (int i = 0; i < num_vox; ++i)
     {
         if (count_v[i] == 0.0)
@@ -432,7 +446,7 @@ inline SlidingWindowResult denoise_tmppca(
         }
     }
 
-    // ── average 
+    // average 
     for (int i = 0; i < num_vox; ++i)
     {
         const double c = count_v[i];
@@ -441,7 +455,7 @@ inline SlidingWindowResult denoise_tmppca(
         for (int m = 0; m < n_modes;  ++m) P_flat[i + (size_t)num_vox * m] /= c;
     }
 
-    // ── SNR gain 
+    // SNR gain 
     std::vector<double> snr_gain(num_vox);
     for (int i = 0; i < num_vox; ++i)
     {

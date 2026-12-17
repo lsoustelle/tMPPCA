@@ -7,7 +7,7 @@ denoise-tmppca = "tmppca.denoise_tmppca_cli:main"
 
 [project]
 name            = "tmppca"
-version         = "0.3"
+version         = "0.4"
 description     = "Tensor MP-PCA denoiser for MRI data (C++/Eigen backend)"
 readme          = "README.md"
 license         = { text = "MIT" }
